@@ -1,0 +1,65 @@
+name: build-and-publish
+
+on:
+  push:
+    branches: [master]
+  schedule:
+    # Daily "latest" check — rebuilds only when a newer stable Dart/Flutter
+    # exists (the resolve step fails the bump, so an unchanged day is a no-op).
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve latest stable Dart + Flutter versions
+        id: ver
+        run: |
+          set -euo pipefail
+          DART=$(curl -fsSL https://storage.googleapis.com/dart-archive/channels/stable/release/latest/VERSION | jq -r .version)
+          # Flutter stable releases are listed as a JSON array of {hash, channel, release_date, version}.
+          FLUTTER=$(curl -fsSL https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json \
+            | jq -r '[.releases[] | select(.channel=="stable")][0].version')
+          echo "dart=$DART" >> "$GITHUB_OUTPUT"
+          echo "flutter=$FLUTTER" >> "$GITHUB_OUTPUT"
+          echo "resolved dart=$DART flutter=$FLUTTER"
+
+      - name: Skip build if image already current
+        id: gate
+        run: |
+          set -euo pipefail
+          TAG="dart${{ steps.ver.outputs.dart }}-flutter${{ steps.ver.outputs.flutter }}"
+          if docker manifest inspect "ghcr.io/arrrrny/devcontainer-dart-flutter:${TAG}" >/dev/null 2>&1; then
+            echo "image ${TAG} already published — nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GHCR
+        if: steps.gate.outputs.build == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (versioned + latest)
+        if: steps.gate.outputs.build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            DART_VERSION=${{ steps.ver.outputs.dart }}
+            FLUTTER_VERSION=${{ steps.ver.outputs.flutter }}
+          tags: |
+            ghcr.io/arrrrny/devcontainer-dart-flutter:dart${{ steps.ver.outputs.dart }}-flutter${{ steps.ver.outputs.flutter }}
+            ghcr.io/arrrrny/devcontainer-dart-flutter:latest
