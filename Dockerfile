@@ -45,7 +45,9 @@ RUN set -eux; \
 ENV PATH="${FLUTTER_HOME}/bin:${DART_HOME}/bin:${PATH}"
 
 # Warm the pub cache and create the vscode-owned cache dirs so the first real
-# run does not pay the cost. Run as vscode so ownership is correct at runtime.
+# run does not pay the cost. The SDK trees were cloned as root; hand them to
+# vscode first so `flutter --version` can write /opt/flutter/bin/cache.
+RUN chown -R vscode:vscode "${FLUTTER_HOME}" "${DART_HOME}"
 USER vscode
 RUN mkdir -p "${PUB_CACHE}" \
  && flutter --version \
