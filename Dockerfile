@@ -61,8 +61,8 @@ RUN chown -R vscode:vscode "${PUB_CACHE}"
 # source of truth; herdr-update/kimi-code-update verify the published .sha256 and
 # swap atomically. /etc/profile.d covers login shells (how `gh codespace exec` and
 # the devcontainer terminal start), matching the iowa reference box.
-COPY scripts/herdr-update scripts/kimi-code-update scripts/fleet-update-on-login /usr/local/bin/
-RUN chmod 755 /usr/local/bin/herdr-update /usr/local/bin/kimi-code-update /usr/local/bin/fleet-update-on-login \
+COPY scripts/herdr-update scripts/kimi-code-update scripts/sync-skills scripts/fleet-update-on-login /usr/local/bin/
+RUN chmod 755 /usr/local/bin/herdr-update /usr/local/bin/kimi-code-update /usr/local/bin/sync-skills /usr/local/bin/fleet-update-on-login \
  && printf '%s\n' \
       'export KIMI_CODE_NO_AUTO_UPDATE=true' \
       'export KIMI_CLI_NO_AUTO_UPDATE=true' \

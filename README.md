@@ -43,7 +43,8 @@ A Codespace has no init/systemd, so the fleet's `herdr-update` and
 snippet also exports `KIMI_CODE_NO_AUTO_UPDATE`, `KIMI_CLI_NO_AUTO_UPDATE`, and
 `KIMI_DISABLE_TELEMETRY=1`. The scripts are vendored in `scripts/` from the
 fleet's `arrrrny/scripts` source of truth; each verifies the published `.sha256`
-and swaps the binary atomically.
+and swaps the binary atomically. `sync-skills` is baked in too, so the fleet's
+agent skills + `~/.agents/AGENTS.md` refresh on every updater run (3×/day).
 
 ## Why
 

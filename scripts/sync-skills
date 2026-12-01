@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# sync-skills — pull arrrrny/skills (the fleet's SINGLE SOURCE OF TRUTH for
+# agent skills, per the AGENTS.md skills-sync rule) and mirror it into
+# ~/.agents/skills.
+#
+# Portable across the fleet: macOS + Linux, bash 3+ compatible. Runs 3x/day
+# on every machine — kimi-code-update invokes it after each update — and is
+# installable standalone through this repo's bootstrap.sh.
+#
+#   sync-skills            pull + mirror into ~/.agents/skills
+#   sync-skills --check    report drift only, change nothing (exit 1 = drifted)
+#   sync-skills --prune    ALSO remove previously-synced skills gone from the repo
+#   sync-skills -h         usage
+#
+# Also carries the fleet's primary rules file: the skills repo's root
+# AGENTS.md is installed to ~/.agents/AGENTS.md (every repo's AGENTS.md
+# points agents there FIRST, so fleet-wide rules change in exactly one
+# place — the skills repo).
+#
+# Safety contract: only skills recorded in the manifest
+# (~/.agents/skills/.synced-by-sync-skills) are ever pruned. A locally
+# authored skill the repo does not carry is NEVER touched — the manifest is
+# what makes the source of truth safe to mirror over a shared directory.
+# Consumers must never hand-edit a synced skill: the next run reverts it.
+# Change skills at the source (a PR against arrrrny/skills, minted by the
+# update-skill flow) and sync again.
+set -uo pipefail
+
+REPO_SLUG="${SKILLS_REPO:-arrrrny/skills}"
+CLONE_DIR="${SKILLS_CLONE_DIR:-$HOME/.local/share/skills-repo}"
+TARGET="${SKILLS_TARGET:-$HOME/.agents/skills}"
+LOG="${SKILLS_SYNC_LOG:-$HOME/.local/share/sync-skills.log}"
+MANIFEST="$TARGET/.synced-by-sync-skills"
+
+MODE="sync"
+case "${1:-}" in
+  --check)   MODE="check" ;;
+  --prune)   MODE="prune" ;;
+  -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  "")        ;;
+  *)         echo "unknown argument: $1" >&2; exit 2 ;;
+esac
+
+mkdir -p "$(dirname "$LOG")" "$TARGET" "$(dirname "$CLONE_DIR")"
+log() { echo "[$(date -Iseconds 2>/dev/null || date)] $*" | tee -a "$LOG" >&2; }
+
+# ── 1. get the skills repo ──────────────────────────────────────────────────
+if [ -d "$CLONE_DIR/.git" ]; then
+  if ! git -C "$CLONE_DIR" fetch origin --prune >/dev/null 2>&1; then
+    log "fetch of $REPO_SLUG failed — keeping the last synced state"
+    exit 1
+  fi
+  DEFAULT="$(git -C "$CLONE_DIR" ls-remote --symref origin HEAD 2>/dev/null \
+    | awk '/^ref:/ { sub("^refs/heads/", "", $2); print $2; exit }')"
+  [ -n "$DEFAULT" ] || DEFAULT="master"
+  if ! git -C "$CLONE_DIR" reset --hard "origin/$DEFAULT" >/dev/null 2>&1; then
+    log "reset to origin/$DEFAULT failed — keeping the last synced state"
+    exit 1
+  fi
+else
+  rm -rf "$CLONE_DIR"
+  if command -v gh >/dev/null 2>&1 \
+     && gh repo view "$REPO_SLUG" >/dev/null 2>&1; then
+    gh repo clone "$REPO_SLUG" "$CLONE_DIR" -- --depth 1 >/dev/null 2>&1 || true
+  fi
+  if [ ! -d "$CLONE_DIR/.git" ]; then
+    git clone --depth 1 "https://github.com/${REPO_SLUG}.git" "$CLONE_DIR" \
+      >/dev/null 2>&1 || { log "clone of $REPO_SLUG failed — nothing synced"; exit 1; }
+  fi
+fi
+
+# ── 2. enumerate repo skills: any directory carrying a SKILL.md ─────────────
+repo_skills="$(find "$CLONE_DIR" -mindepth 2 -maxdepth 2 -name SKILL.md \
+  | sed "s|^$CLONE_DIR/||; s|/SKILL\.md\$||" | sort)"
+if [ -z "$repo_skills" ]; then
+  log "no skills found in $REPO_SLUG — nothing to do"
+  exit 1
+fi
+
+# ── 3. mirror (or in --check, only compare) ─────────────────────────────────
+added=0; updated=0; installed=0; failed=0; drifted=0
+MANIFEST_NEW="$TARGET/.synced-by-sync-skills.new"
+: > "$MANIFEST_NEW"
+
+for rel in $repo_skills; do
+  name="$(basename "$rel")"
+  src="$CLONE_DIR/$rel"
+  dst="$TARGET/$name"
+  state="same"
+  if [ ! -e "$dst" ]; then
+    state="add"
+  elif ! diff -rq "$src" "$dst" >/dev/null 2>&1; then
+    state="update"
+  fi
+  echo "$name" >> "$MANIFEST_NEW"
+
+  if [ "$MODE" = "check" ]; then
+    if [ "$state" != "same" ]; then
+      echo "DRIFT: $name ($state)"
+      drifted=$((drifted + 1))
+    fi
+    continue
+  fi
+
+  # atomic swap: copy to a sibling, then replace, so a mid-copy failure
+  # never leaves a half-written skill where agents read skills from
+  if rm -rf "$dst.new" && cp -R "$src" "$dst.new" \
+     && rm -rf "$dst" && mv "$dst.new" "$dst"; then
+    case "$state" in
+      add)    added=$((added + 1)) ;;
+      update) updated=$((updated + 1)) ;;
+    esac
+    installed=$((installed + 1))
+  else
+    rm -rf "$dst.new"
+    failed=$((failed + 1))
+    log "FAILED to install $name — the previous copy is untouched"
+  fi
+done
+
+# ── 4. carry the fleet rules file ───────────────────────────────────────────
+# The skills repo's root AGENTS.md is the fleet's primary rules file; every
+# repo AGENTS.md points agents at ~/.agents/AGENTS.md, and THIS is the step
+# that keeps that path fresh (fleet rules change once, in the skills repo).
+FLEET_RULES_SRC="$CLONE_DIR/AGENTS.md"
+FLEET_RULES_DST="$HOME/.agents/AGENTS.md"
+if [ -f "$FLEET_RULES_SRC" ]; then
+  if [ "$MODE" = "check" ]; then
+    if ! diff -q "$FLEET_RULES_SRC" "$FLEET_RULES_DST" >/dev/null 2>&1; then
+      echo "DRIFT: AGENTS.md (fleet rules file)"
+      drifted=$((drifted + 1))
+    fi
+  elif cmp -s "$FLEET_RULES_SRC" "$FLEET_RULES_DST" \
+       || (cp "$FLEET_RULES_SRC" "$FLEET_RULES_DST.tmp" \
+           && mv -f "$FLEET_RULES_DST.tmp" "$FLEET_RULES_DST"); then
+    log "fleet rules file current: $FLEET_RULES_DST"
+  else
+    log "WARN: could not install $FLEET_RULES_DST — skills still synced"
+  fi
+fi
+
+# ── 5. prune (prune mode only): manifest-listed skills the repo dropped ─────
+pruned=0
+if [ "$MODE" = "prune" ] && [ -f "$MANIFEST" ]; then
+  while IFS= read -r old; do
+    [ -n "$old" ] || continue
+    if ! grep -qx "$old" "$MANIFEST_NEW" && [ -e "$TARGET/$old" ]; then
+      rm -rf "$TARGET/$old" && pruned=$((pruned + 1)) \
+        && log "pruned $old (removed from $REPO_SLUG)"
+    fi
+  done < "$MANIFEST"
+fi
+
+if [ "$MODE" = "check" ]; then
+  if [ "$drifted" -gt 0 ]; then
+    log "check: $drifted skill(s) drifted from $REPO_SLUG — run sync-skills"
+    exit 1
+  fi
+  log "check: clean — $TARGET matches $REPO_SLUG"
+  exit 0
+fi
+
+mv -f "$MANIFEST_NEW" "$MANIFEST"
+log "synced from $REPO_SLUG: $installed installed ($added added, $updated updated, $pruned pruned, $failed failed) -> $TARGET"
+[ "$failed" -eq 0 ] || exit 1
+exit 0
