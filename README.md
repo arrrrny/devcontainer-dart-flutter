@@ -30,6 +30,20 @@ on a daily schedule. The schedule resolves the latest stable Dart + Flutter and
 **only rebuilds when a newer version exists** (an unchanged day is a no-op), so
 `latest` tracks current stable without spamming builds. Versions are build args,
 so a rebuild is just `docker build --build-arg DART_VERSION=… --build-arg FLUTTER_VERSION=…`.
+A manual **Run workflow** (`workflow_dispatch`) always rebuilds, so a change to
+the image layers (e.g. the fleet-updater layer below) ships without waiting for a
+Dart/Flutter bump.
+
+## Fleet updaters (baked in)
+
+A Codespace has no init/systemd, so the fleet's `herdr-update` and
+`kimi-code-update` scripts are baked into `/usr/local/bin` and run through a
+**throttled login hook** (`fleet-update-on-login`, at most once per 6h) via
+`/etc/profile.d/kimi-fleet.sh` — the same pattern as the iowa reference box. That
+snippet also exports `KIMI_CODE_NO_AUTO_UPDATE`, `KIMI_CLI_NO_AUTO_UPDATE`, and
+`KIMI_DISABLE_TELEMETRY=1`. The scripts are vendored in `scripts/` from the
+fleet's `arrrrny/scripts` source of truth; each verifies the published `.sha256`
+and swaps the binary atomically.
 
 ## Why
 

@@ -55,5 +55,22 @@ RUN mkdir -p "${PUB_CACHE}" \
 USER root
 RUN chown -R vscode:vscode "${PUB_CACHE}"
 
+# Fleet updaters + kimi-code env. A Codespace has no init/systemd, so updates run
+# through a throttled login hook (fleet-update-on-login, once per 6h) instead of a
+# timer. The scripts are vendored in scripts/ from the fleet's arrrrny/scripts
+# source of truth; herdr-update/kimi-code-update verify the published .sha256 and
+# swap atomically. /etc/profile.d covers login shells (how `gh codespace exec` and
+# the devcontainer terminal start), matching the iowa reference box.
+COPY scripts/herdr-update scripts/kimi-code-update scripts/fleet-update-on-login /usr/local/bin/
+RUN chmod 755 /usr/local/bin/herdr-update /usr/local/bin/kimi-code-update /usr/local/bin/fleet-update-on-login \
+ && printf '%s\n' \
+      'export KIMI_CODE_NO_AUTO_UPDATE=true' \
+      'export KIMI_CLI_NO_AUTO_UPDATE=true' \
+      'export KIMI_DISABLE_TELEMETRY=1' \
+      '# Throttled fleet updaters on login (no init/systemd in a Codespace); best-effort.' \
+      '[ -x /usr/local/bin/fleet-update-on-login ] && /usr/local/bin/fleet-update-on-login >/dev/null 2>&1 &' \
+      > /etc/profile.d/kimi-fleet.sh \
+ && chmod 644 /etc/profile.d/kimi-fleet.sh
+
 USER vscode
 CMD ["sleep", "infinity"]

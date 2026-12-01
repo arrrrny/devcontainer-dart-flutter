@@ -1,0 +1,153 @@
+#!/bin/bash
+# herdr-update — install the fork's nightly herdr build (arrrrny/herdr).
+#
+# Portable across the fleet: macOS Intel and Linux x86_64. Those are the only
+# two platforms the fork publishes, so anything else exits 0 with a reason in
+# the log rather than failing a scheduled run.
+#
+#   ./herdr-update              install the latest nightly
+#   ./herdr-update --check      report current vs published, change nothing
+#   ./herdr-update --dry-run    download + verify, do not install
+#
+# Exit: 0 success or "nothing to do" (an update job must not page on a missing
+# release); 1 a real failure; 2 usage.
+#
+# WHY THIS IS HARDENED (2026-11-07): the original script unzipped straight over
+# the live binary and ignored the published `.sha256`. A truncated download or
+# a corrupted asset replaced a working herdr with a broken one, and every
+# running session died with it. This version verifies the checksum, unpacks to
+# a temp dir, and swaps atomically — a failed download leaves the current
+# binary untouched.
+set -uo pipefail
+
+# The fleet proxy must never carry this script's own traffic: on the worker
+# hosts a global HTTPS_PROXY is exported, and a proxy in the path turns a
+# simple release download into a dependency on a box that may be down.
+unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy \
+      ALL_PROXY all_proxy FTP_PROXY ftp_proxy NO_PROXY no_proxy
+
+REPO="arrrrny/herdr"
+RELEASE="nightly"
+BIN_DIR="${HERDR_BIN_DIR:-$HOME/.local/bin}"
+LOG="${HERDR_UPDATE_LOG:-$HOME/.local/share/herdr-update.log}"
+MODE="install"
+
+case "${1:-}" in
+  --check)   MODE="check" ;;
+  --dry-run) MODE="dryrun" ;;
+  -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  "")        ;;
+  *)         echo "unknown argument: $1" >&2; exit 2 ;;
+esac
+
+mkdir -p "$(dirname "$LOG")" "$BIN_DIR"
+log() { echo "[$(date -Iseconds)] $*" | tee -a "$LOG" >&2; }
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+case "$OS-$ARCH" in
+  Linux-x86_64)  ASSET="herdr-linux-x86_64.zip" ;;
+  Darwin-x86_64) ASSET="herdr-darwin-x86_64.zip" ;;
+  *)
+    # Not a failure: the fork publishes exactly two platforms, and a scheduled
+    # job on an unserved host should stay quiet rather than go red forever.
+    log "unsupported platform ${OS}-${ARCH} (published: linux-x86_64, darwin-x86_64) — nothing to do"
+    exit 0
+    ;;
+esac
+
+# The nightly tag is a MOVING release, so the asset URL must be cache-busted or
+# a CDN copy of yesterday's build wins.
+URL="https://github.com/${REPO}/releases/download/${RELEASE}/${ASSET}"
+SHA_URL="${URL}.sha256"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+log "downloading ${ASSET}"
+if ! curl -fsSL --retry 3 --retry-delay 2 -o "$TMP/$ASSET" "${URL}?$(date +%s)"; then
+  log "download failed (the nightly release may not exist yet) — keeping the current binary"
+  exit 0
+fi
+
+# Checksum verification is the whole point of the rewrite: without it a
+# truncated asset installs happily and herdr stops starting.
+if curl -fsSL --retry 3 --retry-delay 2 -o "$TMP/$ASSET.sha256" "$SHA_URL"; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    SUM_CMD="sha256sum"
+  elif command -v shasum >/dev/null 2>&1; then
+    SUM_CMD="shasum -a 256"
+  else
+    SUM_CMD=""
+  fi
+  if [ -n "$SUM_CMD" ]; then
+    expected="$(awk '{print $1}' "$TMP/$ASSET.sha256" | head -1)"
+    actual="$(cd "$TMP" && $SUM_CMD "$ASSET" | awk '{print $1}')"
+    if [ "$expected" != "$actual" ]; then
+      log "CHECKSUM MISMATCH for ${ASSET} (expected ${expected}, got ${actual}) — refusing to install"
+      exit 1
+    fi
+    log "checksum ok"
+  else
+    log "no sha256 tool available — skipping verification"
+  fi
+else
+  log "no published .sha256 for ${ASSET} — skipping verification"
+fi
+
+# Unpack beside the target, never over it: the live binary is what every
+# running herdr session is executing.
+if ! unzip -oq "$TMP/$ASSET" -d "$TMP/unpacked"; then
+  log "unzip failed — keeping the current binary"
+  exit 1
+fi
+NEW_BIN="$TMP/unpacked/herdr"
+if [ ! -f "$NEW_BIN" ]; then
+  log "the archive did not contain a 'herdr' binary — keeping the current binary"
+  exit 1
+fi
+chmod 755 "$NEW_BIN"
+
+new_ver="$("$NEW_BIN" --version 2>/dev/null | head -1)"
+cur_ver="$("$BIN_DIR/herdr" --version 2>/dev/null | head -1)"
+
+if [ "$MODE" = "check" ]; then
+  log "current: ${cur_ver:-none} | published: ${new_ver:-unknown} (${ASSET})"
+  [ "$cur_ver" = "$new_ver" ] && exit 0 || exit 1
+fi
+
+if [ "$MODE" = "dryrun" ]; then
+  log "dry run — verified ${new_ver:-unknown}; would install to $BIN_DIR/herdr (current: ${cur_ver:-none})"
+  exit 0
+fi
+
+# Keep one previous build for a rollback, then swap atomically. `mv` within the
+# same filesystem is atomic, so no session ever sees a partial binary.
+[ -f "$BIN_DIR/herdr" ] && cp -p "$BIN_DIR/herdr" "$BIN_DIR/herdr.prev" 2>/dev/null
+
+if ! mv -f "$NEW_BIN" "$BIN_DIR/herdr"; then
+  log "install to $BIN_DIR/herdr failed — the current binary is untouched"
+  exit 1
+fi
+
+# macOS quarantines downloaded executables; Linux has no xattr.
+if command -v xattr >/dev/null 2>&1; then
+  xattr -c "$BIN_DIR/herdr" 2>/dev/null || true
+fi
+
+log "update complete: ${cur_ver:-none} -> ${new_ver:-unknown} (${ASSET})"
+
+# ── sync-skills rides every install run (best-effort) ───────────────────────
+# arrrrny/skills is the fleet's SINGLE SOURCE OF TRUTH for agent skills and
+# for ~/.agents/AGENTS.md (the primary rules file every repo's AGENTS.md
+# points at FIRST). Carrying the sync here as well as kimi-code-update means
+# the skills + fleet rules refresh 3x/day even when one updater's release is
+# down. A failed skills sync is logged and never fails the binary update.
+SYNC_SKILLS="$HOME/.local/bin/sync-skills"
+[ -x "$SYNC_SKILLS" ] || SYNC_SKILLS="$(cd "$(dirname "$0")" && pwd)/sync-skills"
+if [ -x "$SYNC_SKILLS" ]; then
+  log "syncing agent skills from arrrrny/skills"
+  "$SYNC_SKILLS" >> "$LOG" 2>&1 || log "sync-skills failed (non-fatal)"
+else
+  log "sync-skills not installed — skipping skills sync (bootstrap: arrrrny/scripts repo)"
+fi

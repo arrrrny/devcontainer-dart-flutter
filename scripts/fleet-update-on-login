@@ -1,0 +1,41 @@
+#!/bin/bash
+# fleet-update-on-login — throttled fleet updater for hosts WITHOUT systemd/cron
+# (GitHub Codespaces have no init system). Runs herdr-update + kimi-code-update
+# at most once per FLEET_UPDATE_INTERVAL seconds (default 6h) so a login never
+# pays a cold download and a burst of logins cannot stampede the release CDN.
+#
+# The stamp is per-user in ~/.cache; a corrupt/empty stamp is treated as "never".
+# Each updater is best-effort: a failure is logged by that script and never
+# blocks the other or fails the login shell.
+set -uo pipefail
+
+INTERVAL="${FLEET_UPDATE_INTERVAL:-21600}"
+STAMP="${FLEET_UPDATE_STAMP:-$HOME/.cache/fleet-update.stamp}"
+
+mkdir -p "$(dirname "$STAMP")" 2>/dev/null || exit 0
+
+now="$(date +%s 2>/dev/null || echo 0)"
+last="$(cat "$STAMP" 2>/dev/null || echo 0)"
+case "$last" in
+  ''|*[!0-9]*) last=0 ;;
+esac
+
+# Still inside the throttle window — nothing to do.
+if [ "$now" -gt 0 ] && [ $((now - last)) -lt "$INTERVAL" ]; then
+  exit 0
+fi
+
+echo "$now" >"$STAMP" 2>/dev/null || true
+
+for updater in herdr-update kimi-code-update; do
+  # Image installs live system-wide in /usr/local/bin; a Codespace's per-user
+  # install lives in ~/.local/bin. Use whichever is present.
+  for dir in /usr/local/bin "$HOME/.local/bin"; do
+    if [ -x "$dir/$updater" ]; then
+      "$dir/$updater" || true
+      break
+    fi
+  done
+done
+
+exit 0

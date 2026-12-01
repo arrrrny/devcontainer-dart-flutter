@@ -35,6 +35,14 @@ jobs:
         id: gate
         run: |
           set -euo pipefail
+          # A manual dispatch always rebuilds: the versioned tag may already
+          # exist while the image layers changed (e.g. the fleet-updater layer),
+          # and the tag alone cannot see that.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "manual dispatch — forcing rebuild"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           TAG="dart${{ steps.ver.outputs.dart }}-flutter${{ steps.ver.outputs.flutter }}"
           if docker manifest inspect "ghcr.io/arrrrny/devcontainer-dart-flutter:${TAG}" >/dev/null 2>&1; then
             echo "image ${TAG} already published — nothing to do"
