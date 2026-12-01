@@ -26,6 +26,13 @@
 # update-skill flow) and sync again.
 set -uo pipefail
 
+# A GitHub Codespace injects a per-repo GITHUB_TOKEN (ghu_) that is scoped to
+# the codespace's own repository and CANNOT read other private repos, so the
+# clone of arrrrny/skills fails there. Drop it so gh/git fall back to the
+# persistent ~/.config/gh/hosts.yml credential (the iowa-parity PAT). On hosts
+# without those env vars (iowa, a normal workstation) this is a no-op.
+unset GH_TOKEN GITHUB_TOKEN
+
 REPO_SLUG="${SKILLS_REPO:-arrrrny/skills}"
 CLONE_DIR="${SKILLS_CLONE_DIR:-$HOME/.local/share/skills-repo}"
 TARGET="${SKILLS_TARGET:-$HOME/.agents/skills}"
